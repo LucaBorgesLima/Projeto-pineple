@@ -5,6 +5,7 @@ from pathlib import Path
 import requests
 from dotenv import load_dotenv
 from data_atualizacao import aplicar_data_atualizacao
+import logging
 
 url = "https://real-time-amazon-data.p.rapidapi.com/search"
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,8 +31,7 @@ for page in range(1, 4):
     }
 
     response = requests.get(url, headers=headers, params=querystring, timeout=30)
-    response.raise_for_status()
-    print(response.status_code)
+    logging.info(f"request Get ok. Status code: {response.status_code}")
     response_json = response.json()
 
     products = response_json["data"]["products"]
@@ -64,7 +64,7 @@ snapshot_path = raw_path.parent / nome_snapshot
 with open(snapshot_path, "w", encoding="utf-8") as f:
     json.dump(produtos_atualizados, f, indent=4, ensure_ascii=False)
 
-print(f"Snapshot criado em: {snapshot_path}")
+logging.info(f"Snapshot criado em: {snapshot_path}")
 
 
 

@@ -1,9 +1,5 @@
 from datetime import datetime, timezone
 
-# data_criacao: primeira carga em que o produto apareceu
-# data_atualizacao: última carga em que um campo relevante mudou
-# ultima_vez_visto: última carga em que o produto veio da API (produtos que
-#   saíram da busca continuam no acumulado, mas com valor antigo aqui)
 CAMPOS_CONTROLE = ("data_criacao", "data_atualizacao", "ultima_vez_visto")
 CAMPOS_RELEVANTES = ("product_title", "product_price", "product_star_rating")  # ajuste
 

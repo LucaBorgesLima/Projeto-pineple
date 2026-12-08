@@ -1,15 +1,35 @@
+
+
+import sys
+from pathlib import Path
+
 import requests
 
-url = "https://economia.awesomeapi.com.br/last/USD-BRL,EUR-BRL"
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from utils.log import configurar_log, falhar  # noqa: E402
+
+log = configurar_log("cambio")
+
+URL = "https://economia.awesomeapi.com.br/last/USD-BRL,EUR-BRL"
 
 
-resposta = requests.get(url)
+def main():
+    try:
+        resposta = requests.get(URL, timeout=30)
+    except requests.RequestException as erro:
+        falhar(log, "Falha ao consultar a cotação: %s", erro)
 
-if resposta.status_code == 200:
+    if not resposta.ok:
+        falhar(log, "API de câmbio respondeu HTTP %d: %s",
+               resposta.status_code, resposta.text[:300])
+
     dados = resposta.json()
-    dolar = dados['USDBRL']['bid']
-    print(f"O valor do dólar em reais é: R$ {dolar}")
+    log.info("Cotação: USD/BRL %s | EUR/BRL %s",
+             dados["USDBRL"]["bid"], dados["EURBRL"]["bid"])
+    return dados
 
-else:
-    print(resposta.status_code)
 
+if __name__ == "__main__":
+    main()

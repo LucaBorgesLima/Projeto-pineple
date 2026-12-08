@@ -17,6 +17,8 @@ silver/
 transform/
   gold.py               modelo estrela: dim_produto, dim_data, fact_preco_produto
   mysql.py              cria o banco/tabelas e faz upsert da Gold no MySQL
+utils/
+  log.py                configuração de logging compartilhada
 pipeline.py             roda todas as etapas em ordem
 ```
 
@@ -51,6 +53,17 @@ python pipeline.py --pular bronze mysql --data 2026-12-03
 
 O pipeline para na primeira etapa que falhar. Cada etapa também pode ser
 rodada sozinha (`python silver/limpeza.py`, etc.).
+
+## Logs
+
+Cada execução grava no console e em `logs/pipeline_AAAA-MM-DD.log`, com um id
+comum a todas as etapas. Para ver mais detalhes:
+
+```powershell
+$env:LOG_LEVEL = "DEBUG"; python pipeline.py --pular bronze mysql
+```
+
+O significado de cada mensagem está em [LOGGING_DOCUMENTACAO.md](LOGGING_DOCUMENTACAO.md).
 
 ## Colunas de controle (Bronze)
 

@@ -8,6 +8,9 @@ Exemplos:
   python pipeline.py --pular mysql           # sem carregar no banco
   python pipeline.py --pular bronze          # reprocessa sem chamar a API
   python pipeline.py --pular bronze mysql --data 2026-12-03
+
+Logs: console e logs/pipeline_AAAA-MM-DD.log. Todas as etapas de uma execução
+compartilham o mesmo id (coluna depois do nível). LOG_LEVEL=DEBUG mostra mais.
 """
 
 import argparse
@@ -17,6 +20,11 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+from utils.log import configurar_log, id_execucao  # noqa: E402
+
+log = configurar_log("pipe")
 
 ETAPAS = {
     "bronze": ROOT / "bronze" / "extrair_produtos.py",
@@ -27,17 +35,18 @@ ETAPAS = {
 
 
 def rodar(nome, script, args_extras):
-    print(f"\n=== {nome.upper()} ({script.relative_to(ROOT)}) ===", flush=True)
+    log.info("=== Etapa %s iniciada (%s)", nome, script.relative_to(ROOT).as_posix())
     inicio = time.perf_counter()
     # Cada etapa roda num processo próprio, com o mesmo Python deste script,
-    # do mesmo jeito que rodaria à mão.
+    # do mesmo jeito que rodaria à mão. O ambiente herdado leva o id da execução.
     resultado = subprocess.run([sys.executable, str(script), *args_extras], cwd=ROOT)
     duracao = time.perf_counter() - inicio
     if resultado.returncode != 0:
-        print(f"\n[ERRO] Etapa '{nome}' falhou (código {resultado.returncode}) "
-              f"após {duracao:.1f}s. Etapas seguintes não foram executadas.")
+        log.error("Etapa %s falhou (código %d) após %.1fs. Etapas seguintes não foram "
+                  "executadas; veja as linhas acima com o mesmo id.",
+                  nome, resultado.returncode, duracao)
         sys.exit(resultado.returncode)
-    print(f"[OK] {nome} em {duracao:.1f}s")
+    log.info("Etapa %s concluída em %.1fs", nome, duracao)
 
 
 def main():
@@ -55,14 +64,16 @@ def main():
     a_rodar = [nome for nome in ETAPAS if nome not in args.pular]
     if not a_rodar:
         parser.error("nenhuma etapa para rodar")
-    print("Etapas:", " -> ".join(a_rodar))
+    id_execucao()  # garante o id no ambiente antes de criar os subprocessos
+    log.info("Pipeline iniciado: %s | log em logs/pipeline_%s.log",
+             " -> ".join(a_rodar), time.strftime("%Y-%m-%d"))
 
     inicio = time.perf_counter()
     for nome in a_rodar:
         extras = ["--data", args.data] if nome == "gold" and args.data else []
         rodar(nome, ETAPAS[nome], extras)
 
-    print(f"\nPipeline concluído em {time.perf_counter() - inicio:.1f}s.")
+    log.info("Pipeline concluído em %.1fs", time.perf_counter() - inicio)
 
 
 if __name__ == "__main__":

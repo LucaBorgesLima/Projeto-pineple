@@ -3,25 +3,38 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]                 # raiz do projeto
+sys.path.insert(0, str(ROOT))
+
+from utils.log import configurar_log, falhar  # noqa: E402
+
+log = configurar_log("silver")
 BRONZE_RAW = ROOT / "bronze" / "raw" / "all_amazon_products.json"
 SILVER_DIR = ROOT / "silver"
 FUSO = "America/Sao_Paulo"
+# Acima dessa fração de produtos sem preço na última carga, avisa
+LIMITE_SEM_PRECO = 0.2
 
 
 def carregar_bronze(caminho: Path = BRONZE_RAW) -> pd.DataFrame:
     """Carrega o JSON bruto da Bronze e retorna um DataFrame."""
+    if not caminho.exists():
+        falhar(log, "Arquivo da Bronze não encontrado: %s. Rode bronze/extrair_produtos.py antes.", caminho)
     with open(caminho, "r", encoding="utf-8") as f:
         dados = json.load(f)
-    return pd.DataFrame(dados)
+    if not dados:
+        falhar(log, "Arquivo da Bronze está vazio: %s", caminho)
+    df = pd.DataFrame(dados)
+    log.info("Lidos %d produtos de %s (%d colunas)", len(df), caminho.name, df.shape[1])
+    return df
 
 
 def selecionar_colunas(df: pd.DataFrame) -> pd.DataFrame:
-    """Mantem so as colunas relevantes e remove duplicatas por ASIN."""
     colunas = [
         "asin",
         "product_title",
@@ -40,8 +53,24 @@ def selecionar_colunas(df: pd.DataFrame) -> pd.DataFrame:
     ]
     # Cargas antigas da Bronze não têm ultima_vez_visto: a coluna entra vazia.
     if "ultima_vez_visto" not in df.columns:
+        log.warning("Bronze sem ultima_vez_visto (carga antiga): a Gold vai usar todos os produtos")
         df = df.assign(ultima_vez_visto=None)
-    return df[colunas].drop_duplicates(subset="asin").copy()
+
+    faltando = [c for c in colunas if c not in df.columns]
+    if faltando:
+        falhar(log, "A Bronze não tem as colunas esperadas: %s (a API mudou o formato?)",
+               ", ".join(faltando))
+
+    sem_asin = int(df["asin"].isna().sum())
+    if sem_asin:
+        log.warning("%d produtos sem ASIN descartados", sem_asin)
+        df = df[df["asin"].notna()]
+
+    antes = len(df)
+    df = df[colunas].drop_duplicates(subset="asin").copy()
+    if len(df) < antes:
+        log.warning("%d linhas com ASIN repetido removidas", antes - len(df))
+    return df
 
 
 def renomear_colunas(df: pd.DataFrame) -> pd.DataFrame:
@@ -81,24 +110,26 @@ def converter_precos(df: pd.DataFrame) -> pd.DataFrame:
         if col not in df.columns:
             continue
         # So converte se a coluna ainda estiver como texto (object ou string dtype).
-        # Valores ausentes (None/NaN) viram NaN apos o astype(float).
+        # Valores ausentes (None/NaN) viram NaN.
         if pd.api.types.is_string_dtype(df[col]):
-            df[col] = (
+            texto = (
                 df[col]
                 .astype(str)
                 .str.replace("$", "", regex=False)
                 .str.replace(",", "", regex=False)
                 .replace({"": pd.NA, "nan": pd.NA, "None": pd.NA})
-                .astype(float)
             )
+            numero = pd.to_numeric(texto, errors="coerce")
+            # Valores que existiam mas não viraram número (ex.: "See price in cart")
+            invalidos = texto.notna() & numero.isna()
+            if invalidos.any():
+                log.warning("%s: %d valores não numéricos viraram nulos, ex.: %s",
+                            col, int(invalidos.sum()), df.loc[invalidos, col].unique()[:3].tolist())
+            df[col] = numero.astype(float)
     return df
 
 
 def converter_datas(df: pd.DataFrame) -> pd.DataFrame:
-    """Converte colunas de data/hora para datetime com fuso UTC."""
-    # Sem checar o dtype: no pandas 3 texto não é mais "object", e
-    # to_datetime já não faz nada com colunas que já são datetime.
-    # ISO8601 porque a Bronze grava horários com e sem fração de segundo.
     colunas_datetime = ["data_criacao", "data_atualizacao", "ultima_vez_visto"]
     for col in colunas_datetime:
         if col in df.columns:
@@ -110,8 +141,6 @@ def salvar_silver(df: pd.DataFrame, diretorio: Path = SILVER_DIR) -> None:
     """Grava os arquivos Parquet na camada Silver."""
     diretorio.mkdir(parents=True, exist_ok=True)
 
-    # O snapshot leva o dia da extração da Bronze em Brasília (o mesmo dia que
-    # a Gold usa como data_key), não o dia em que a Silver rodou.
     visto = df["ultima_vez_visto"] if "ultima_vez_visto" in df else None
     if visto is not None and visto.notna().any():
         dia = visto.max().tz_convert(FUSO)
@@ -121,28 +150,50 @@ def salvar_silver(df: pd.DataFrame, diretorio: Path = SILVER_DIR) -> None:
     df.to_parquet(diretorio / "produtos_atual.parquet", index=False)
     df.to_parquet(diretorio / f"produtos_{dia:%Y-%m-%d}.parquet", index=False)
 
-    print(f"{len(df)} linhas salvas em {diretorio.resolve()}")
+    log.info("%d linhas salvas em %s (produtos_atual e produtos_%s)",
+             len(df), diretorio.name, f"{dia:%Y-%m-%d}")
 
 
 def limpar(caminho_bronze: Path = BRONZE_RAW, diretorio_silver: Path = SILVER_DIR) -> pd.DataFrame:
     """Executa o pipeline completo de limpeza da camada Silver."""
     df = carregar_bronze(caminho_bronze)
-    print("Colunas e tipos apos leitura do bronze:")
-    print(df.dtypes)
+    log.debug("Tipos lidos da Bronze: %s", _tipos(df))
 
     df = selecionar_colunas(df)
     df = renomear_colunas(df)
     df = converter_precos(df)
     df = converter_datas(df)
+    validar(df)
 
     salvar_silver(df, diretorio_silver)
 
-    print("\nColunas e tipos apos limpeza:")
-    print(df.dtypes)
-    print("\nContagem de valores ausentes por coluna:")
-    print(df.isna().sum())
+    log.debug("Tipos após limpeza: %s", _tipos(df))
+    nulos = df.isna().sum()
+    log.debug("Nulos por coluna: %s",
+              ", ".join(f"{c}={n}" for c, n in nulos.items() if n) or "nenhum")
 
     return df
+
+
+def _tipos(df: pd.DataFrame) -> str:
+    return ", ".join(f"{c}={t}" for c, t in df.dtypes.astype(str).items())
+
+
+def validar(df: pd.DataFrame) -> None:
+    """Confere a qualidade dos produtos da última carga (os que vão para a fato)."""
+    visto = df["ultima_vez_visto"]
+    ultima = df[visto == visto.max()] if visto.notna().any() else df
+    log.info("Produtos da última carga: %d de %d no acumulado", len(ultima), len(df))
+
+    sem_preco = int(ultima["preco_usd"].isna().sum())
+    if sem_preco:
+        fracao = sem_preco / len(ultima)
+        nivel = log.warning if fracao > LIMITE_SEM_PRECO else log.info
+        nivel("%d produtos da última carga sem preço (%.0f%%)", sem_preco, fracao * 100)
+
+    fora = ultima[(ultima["nota"] < 0) | (ultima["nota"] > 5)]
+    if len(fora):
+        log.warning("%d produtos com nota fora de 0-5: %s", len(fora), fora["asin"].tolist()[:5])
 
 
 def main() -> None:

@@ -1,11 +1,21 @@
+"""
+Camada Gold: monta o modelo estrela (dim_produto, dim_data, fact_preco_produto)
+a partir da Silver. A fato recebe só os produtos da última carga da Bronze.
+"""
 
 import argparse
 import re
+import sys
 from pathlib import Path
 
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from utils.log import configurar_log, falhar  # noqa: E402
+
+log = configurar_log("gold")
 SILVER = ROOT / "silver" / "produtos_atual.parquet"
 GOLD = ROOT / "gold"
 FUSO = "America/Sao_Paulo"
@@ -98,9 +108,27 @@ def montar_fato(silver, dim_produto, data_key):
         "nota", "qtd_avaliacoes", "qtd_ofertas", "prime", "vendas_mes_min",
     ]]
 
+    log.info("Fato do dia %d: %d produtos", data_key, len(f))
+    sem_preco = int(f["preco_usd"].isna().sum())
+    if sem_preco:
+        log.info("%d produtos do dia sem preço (preco_usd nulo)", sem_preco)
+    negativos = f[f["desconto_pct"] < 0]
+    if len(negativos):
+        log.warning("%d produtos com preço acima do original (desconto negativo), produto_key: %s",
+                    len(negativos), negativos["produto_key"].tolist()[:5])
+    nao_lidos = f["vendas_mes_min"].isna() & produtos_da_ultima_carga(silver)["volume_vendas"].notna().to_numpy()
+    if nao_lidos.any():
+        log.warning("%d textos de volume de vendas não reconhecidos, ex.: %s", int(nao_lidos.sum()),
+                    produtos_da_ultima_carga(silver)["volume_vendas"][nao_lidos.to_numpy()].tolist()[:3])
+
     caminho = GOLD / "fact_preco_produto.parquet"
     if caminho.exists():
-        f = pd.concat([pd.read_parquet(caminho), f], ignore_index=True)
+        antiga = pd.read_parquet(caminho)
+        ja_existia = int((antiga["data_key"] == data_key).sum())
+        if ja_existia:
+            log.warning("Dia %d já estava na fato (%d linhas): reprocessando, as linhas do dia "
+                        "serão substituídas", data_key, ja_existia)
+        f = pd.concat([antiga, f], ignore_index=True)
     return (
         f.drop_duplicates(subset=["produto_key", "data_key"], keep="last")
         .sort_values(["data_key", "produto_key"])
@@ -109,35 +137,49 @@ def montar_fato(silver, dim_produto, data_key):
 
 
 def main(data_carga=None):
+    if not SILVER.exists():
+        falhar(log, "Silver não encontrada: %s. Rode silver/limpeza.py antes.", SILVER)
     silver = pd.read_parquet(SILVER)
-    if silver["asin"].duplicated().any():
-        raise SystemExit("A silver tem asin repetido; corrija antes de montar a gold.")
+    log.info("Lidos %d produtos da Silver", len(silver))
+    repetidos = silver.loc[silver["asin"].duplicated(), "asin"]
+    if len(repetidos):
+        falhar(log, "A Silver tem %d ASIN repetidos (ex.: %s); corrija antes de montar a Gold.",
+               len(repetidos), repetidos.tolist()[:5])
 
     # Sem --data: usa o dia em que a Bronze foi extraída, não o dia de hoje,
     # para a fato não receber a data errada se a Gold rodar outro dia.
-    if data_carga is None:
-        data_carga = data_da_ultima_carga(silver) or pd.Timestamp.now(tz=FUSO).date()
-    print(f"Data da carga: {data_carga}")
+    if data_carga is not None:
+        log.info("Data da carga: %s (informada com --data)", data_carga)
+    elif (data_carga := data_da_ultima_carga(silver)) is not None:
+        log.info("Data da carga: %s (dia da última extração da Bronze)", data_carga)
+    else:
+        data_carga = pd.Timestamp.now(tz=FUSO).date()
+        log.warning("Data da carga: %s (hoje). A Silver não tem ultima_vez_visto, então não dá "
+                    "para saber o dia da extração; confira se é o dia certo ou use --data.",
+                    data_carga)
 
     GOLD.mkdir(exist_ok=True)
     data_key = int(pd.Timestamp(data_carga).strftime("%Y%m%d"))
+
+    produtos_antes = len(pd.read_parquet(GOLD / "dim_produto.parquet"))         if (GOLD / "dim_produto.parquet").exists() else 0
 
     dim_data = montar_dim_data(data_carga)
     dim_produto = montar_dim_produto(silver)
     fato = montar_fato(silver, dim_produto, data_key)
 
     if fato["produto_key"].isna().any():
-        raise SystemExit("Há produtos da fato sem produto_key.")
+        falhar(log, "%d linhas da fato sem produto_key; nada foi gravado.",
+               int(fato["produto_key"].isna().sum()))
 
     dim_data.to_parquet(GOLD / "dim_data.parquet", index=False)
     dim_produto.to_parquet(GOLD / "dim_produto.parquet", index=False)
     fato.to_parquet(GOLD / "fact_preco_produto.parquet", index=False)
 
-    print(f"dim_produto: {len(dim_produto)} produtos")
-    print(f"dim_data: {len(dim_data)} dia(s)")
-    print(f"fact_preco_produto: {len(fato)} linhas "
-          f"({fato['data_key'].nunique()} dia(s) de carga)")
-    print(f"Arquivos em {GOLD}")
+    log.info("dim_produto: %d produtos (%d novos)", len(dim_produto), len(dim_produto) - produtos_antes)
+    log.info("dim_data: %d dia(s)", len(dim_data))
+    log.info("fact_preco_produto: %d linhas em %d dia(s) de carga",
+             len(fato), fato["data_key"].nunique())
+    log.debug("Arquivos gravados em %s", GOLD)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,11 @@
+"""
+Carga no MySQL: cria o banco e as tabelas se não existirem e faz upsert da
+Gold por meio de tabelas de passagem (stg_*).
+"""
 
 import os
 import re
+import sys
 from pathlib import Path
 
 import pandas as pd
@@ -11,11 +16,15 @@ from sqlalchemy.exc import OperationalError, ProgrammingError
 
 ROOT = Path(__file__).resolve().parents[1]
 GOLD = ROOT / "gold"
+sys.path.insert(0, str(ROOT))
+
+from utils.log import configurar_log, falhar  # noqa: E402
+
+log = configurar_log("mysql")
 load_dotenv(ROOT / ".env")
 
 DATABASE_URL = os.getenv("DATABASE_URL")
-if not DATABASE_URL:
-    raise RuntimeError("Defina DATABASE_URL no arquivo .env")
+TABELAS = ("dim_data", "dim_produto", "fact_preco_produto")
 
 DDL = [
     """
@@ -102,9 +111,11 @@ def garantir_banco(url_texto):
     url = make_url(url_texto)
     nome = url.database
     if not nome:
-        raise RuntimeError("A DATABASE_URL precisa informar o nome do banco (.../nome_do_banco)")
+        falhar(log, "A DATABASE_URL precisa informar o nome do banco (.../nome_do_banco)")
     if not re.fullmatch(r"[A-Za-z0-9_]+", nome):
-        raise RuntimeError("Nome de banco inválido: use só letras, números e _")
+        falhar(log, "Nome de banco inválido: %r. Use só letras, números e _", nome)
+    # Nunca registrar a URL crua: ela contém a senha
+    log.info("Conectando a %s", url.render_as_string(hide_password=True))
 
     # Conecta sem escolher banco, para poder criar o banco desejado
     admin = create_engine(url._replace(database=None), isolation_level="AUTOCOMMIT")
@@ -115,27 +126,23 @@ def garantir_banco(url_texto):
                 {"nome": nome},
             ).scalar()
             if existe:
-                print(f"Banco '{nome}' já existe.")
+                log.debug("Banco '%s' já existe", nome)
             else:
                 conn.execute(text(f"CREATE DATABASE `{nome}` CHARACTER SET utf8mb4"))
-                print(f"Banco '{nome}' criado.")
+                log.info("Banco '%s' criado", nome)
     except OperationalError as erro:
         # 1044/1045 = sem permissão / acesso negado; 2003 etc. = servidor inacessível
         codigo = getattr(erro.orig, "args", [None])[0]
         if codigo in (1044, 1045, 1227):
-            raise SystemExit(
-                f"Acesso negado ou sem permissão para criar o banco '{nome}'. Confira usuário e senha "
-                f"da DATABASE_URL, ou crie o banco manualmente (CREATE DATABASE {nome};).\n{erro.orig}"
-            )
-        raise SystemExit(
-            "Não foi possível conectar ao MySQL. Confira se o servidor está ligado "
-            f"e se usuário, senha, host e porta da DATABASE_URL estão certos.\n{erro.orig}"
-        )
+            falhar(log, "Acesso negado ou sem permissão para criar o banco '%s'. Confira usuário e "
+                   "senha da DATABASE_URL, ou crie o banco manualmente (CREATE DATABASE %s;). "
+                   "Erro do MySQL: %s", nome, nome, erro.orig)
+        falhar(log, "Não foi possível conectar ao MySQL. Confira se o servidor está ligado e se "
+               "usuário, senha, host e porta da DATABASE_URL estão certos. Erro: %s", erro.orig)
     except ProgrammingError as erro:
-        raise SystemExit(
-            f"O usuário da DATABASE_URL não tem permissão para criar o banco '{nome}'. "
-            f"Crie-o manualmente (CREATE DATABASE {nome};) ou use um usuário com permissão.\n{erro.orig}"
-        )
+        falhar(log, "O usuário da DATABASE_URL não tem permissão para criar o banco '%s'. Crie-o "
+               "manualmente (CREATE DATABASE %s;) ou use um usuário com permissão. Erro: %s",
+               nome, nome, erro.orig)
     finally:
         admin.dispose()
 
@@ -143,8 +150,10 @@ def garantir_banco(url_texto):
 def ler(nome):
     caminho = GOLD / f"{nome}.parquet"
     if not caminho.exists():
-        raise SystemExit(f"Arquivo não encontrado: {caminho}. Rode transform/gold.py antes.")
-    return pd.read_parquet(caminho)
+        falhar(log, "Arquivo não encontrado: %s. Rode transform/gold.py antes.", caminho)
+    df = pd.read_parquet(caminho)
+    log.debug("Lido %s: %d linhas", caminho.name, len(df))
+    return df
 
 
 def para_utc_ingenuo(df, colunas):
@@ -155,7 +164,14 @@ def para_utc_ingenuo(df, colunas):
     return df
 
 
+def contar(conn):
+    return {t: conn.execute(text(f"SELECT COUNT(*) FROM {t}")).scalar() for t in TABELAS}
+
+
 def main():
+    if not DATABASE_URL:
+        falhar(log, "Defina DATABASE_URL no arquivo .env")
+
     dim_produto = para_utc_ingenuo(ler("dim_produto"), ["primeira_vez_visto"])
     dim_data = ler("dim_data")
     fato = para_utc_ingenuo(ler("fact_preco_produto"), ["atualizado_em"])
@@ -166,23 +182,32 @@ def main():
     with engine.begin() as conn:
         for comando in DDL:
             conn.execute(text(comando))
+        antes = contar(conn)
+    log.debug("Tabelas garantidas. Linhas antes da carga: %s", antes)
 
-    # Tabelas de passagem; o DDL acima já fez commit (limitação do MySQL),
-    # mas a carga abaixo roda numa única transação: se falhar, volta tudo.
-    with engine.begin() as conn:
-        dim_data.to_sql("stg_dim_data", conn, if_exists="replace", index=False)
-        dim_produto.to_sql("stg_dim_produto", conn, if_exists="replace", index=False)
-        fato.to_sql("stg_fato", conn, if_exists="replace", index=False)
-        for comando in UPSERT:
-            conn.execute(text(comando))
+    # Tabelas de passagem. CREATE/DROP fazem commit implícito no MySQL, então
+    # só os três upserts abaixo são de fato atômicos.
+    try:
+        with engine.begin() as conn:
+            dim_data.to_sql("stg_dim_data", conn, if_exists="replace", index=False)
+            dim_produto.to_sql("stg_dim_produto", conn, if_exists="replace", index=False)
+            fato.to_sql("stg_fato", conn, if_exists="replace", index=False)
+            log.debug("Passagem enviada: dim_data=%d, dim_produto=%d, fato=%d linhas",
+                      len(dim_data), len(dim_produto), len(fato))
+            for tabela, comando in zip(TABELAS, UPSERT):
+                afetadas = conn.execute(text(comando)).rowcount
+                # No MySQL, rowcount conta 1 por linha inserida e 2 por linha alterada
+                log.debug("Upsert %s: rowcount %d", tabela, afetadas)
+    except Exception:
+        log.exception("Falha na carga; os upserts foram desfeitos (as tabelas stg_* podem ter ficado)")
+        raise SystemExit(1)
 
     with engine.begin() as conn:
         conn.execute(text("DROP TABLE IF EXISTS stg_dim_data, stg_dim_produto, stg_fato"))
+        depois = contar(conn)
 
-    with engine.connect() as conn:
-        for tabela in ("dim_produto", "dim_data", "fact_preco_produto"):
-            n = conn.execute(text(f"SELECT COUNT(*) FROM {tabela}")).scalar()
-            print(f"{tabela}: {n} linhas")
+    for tabela in TABELAS:
+        log.info("%s: %d linhas (+%d novas)", tabela, depois[tabela], depois[tabela] - antes[tabela])
 
 
 if __name__ == "__main__":
