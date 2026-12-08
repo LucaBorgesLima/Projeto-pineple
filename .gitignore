@@ -1,0 +1,14 @@
+# Segredos
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.ipynb_checkpoints/
+
+# Silver é recriada a partir da Bronze (python silver/limpeza.py)
+silver/*.parquet
+
+# Logs de execução
+logs/

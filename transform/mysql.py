@@ -1,0 +1,189 @@
+
+import os
+import re
+from pathlib import Path
+
+import pandas as pd
+from dotenv import load_dotenv
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError, ProgrammingError
+
+ROOT = Path(__file__).resolve().parents[1]
+GOLD = ROOT / "gold"
+load_dotenv(ROOT / ".env")
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+if not DATABASE_URL:
+    raise RuntimeError("Defina DATABASE_URL no arquivo .env")
+
+DDL = [
+    """
+    CREATE TABLE IF NOT EXISTS dim_produto (
+        produto_key        INT PRIMARY KEY,
+        asin               VARCHAR(20) NOT NULL UNIQUE,
+        titulo             TEXT,
+        url                TEXT,
+        primeira_vez_visto DATETIME
+    ) CHARACTER SET utf8mb4
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS dim_data (
+        data_key   INT PRIMARY KEY,
+        data       DATE NOT NULL,
+        ano        SMALLINT,
+        mes        SMALLINT,
+        dia        SMALLINT,
+        dia_semana SMALLINT
+    ) CHARACTER SET utf8mb4
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS fact_preco_produto (
+        produto_key        INT NOT NULL,
+        data_key           INT NOT NULL,
+        atualizado_em      DATETIME,
+        preco_usd          DECIMAL(10,2),
+        preco_original_usd DECIMAL(10,2),
+        menor_oferta_usd   DECIMAL(10,2),
+        desconto_pct       DECIMAL(5,2),
+        nota               DECIMAL(2,1),
+        qtd_avaliacoes     INT,
+        qtd_ofertas        INT,
+        prime              TINYINT(1),
+        vendas_mes_min     INT,
+        PRIMARY KEY (produto_key, data_key),
+        FOREIGN KEY (produto_key) REFERENCES dim_produto (produto_key),
+        FOREIGN KEY (data_key) REFERENCES dim_data (data_key)
+    ) CHARACTER SET utf8mb4
+    """,
+]
+
+UPSERT = [
+    """
+    INSERT IGNORE INTO dim_data (data_key, data, ano, mes, dia, dia_semana)
+    SELECT data_key, data, ano, mes, dia, dia_semana FROM stg_dim_data
+    """,
+    """
+    INSERT INTO dim_produto (produto_key, asin, titulo, url, primeira_vez_visto)
+    SELECT produto_key, asin, titulo, url, primeira_vez_visto FROM stg_dim_produto AS novo
+    ON DUPLICATE KEY UPDATE
+        titulo = novo.titulo,
+        url = novo.url,
+        primeira_vez_visto = COALESCE(LEAST(dim_produto.primeira_vez_visto, novo.primeira_vez_visto),
+                                      dim_produto.primeira_vez_visto, novo.primeira_vez_visto)
+    """,
+    """
+    INSERT INTO fact_preco_produto (
+        produto_key, data_key, atualizado_em, preco_usd, preco_original_usd,
+        menor_oferta_usd, desconto_pct, nota, qtd_avaliacoes, qtd_ofertas,
+        prime, vendas_mes_min
+    )
+    SELECT produto_key, data_key, atualizado_em, preco_usd, preco_original_usd,
+           menor_oferta_usd, desconto_pct, nota, qtd_avaliacoes, qtd_ofertas,
+           prime, vendas_mes_min
+    FROM stg_fato AS novo
+    ON DUPLICATE KEY UPDATE
+        atualizado_em      = novo.atualizado_em,
+        preco_usd          = novo.preco_usd,
+        preco_original_usd = novo.preco_original_usd,
+        menor_oferta_usd   = novo.menor_oferta_usd,
+        desconto_pct       = novo.desconto_pct,
+        nota               = novo.nota,
+        qtd_avaliacoes     = novo.qtd_avaliacoes,
+        qtd_ofertas        = novo.qtd_ofertas,
+        prime              = novo.prime,
+        vendas_mes_min     = novo.vendas_mes_min
+    """,
+]
+
+
+def garantir_banco(url_texto):
+    """Cria o banco indicado na DATABASE_URL se ele ainda não existir."""
+    url = make_url(url_texto)
+    nome = url.database
+    if not nome:
+        raise RuntimeError("A DATABASE_URL precisa informar o nome do banco (.../nome_do_banco)")
+    if not re.fullmatch(r"[A-Za-z0-9_]+", nome):
+        raise RuntimeError("Nome de banco inválido: use só letras, números e _")
+
+    # Conecta sem escolher banco, para poder criar o banco desejado
+    admin = create_engine(url._replace(database=None), isolation_level="AUTOCOMMIT")
+    try:
+        with admin.connect() as conn:
+            existe = conn.execute(
+                text("SELECT 1 FROM information_schema.schemata WHERE schema_name = :nome"),
+                {"nome": nome},
+            ).scalar()
+            if existe:
+                print(f"Banco '{nome}' já existe.")
+            else:
+                conn.execute(text(f"CREATE DATABASE `{nome}` CHARACTER SET utf8mb4"))
+                print(f"Banco '{nome}' criado.")
+    except OperationalError as erro:
+        # 1044/1045 = sem permissão / acesso negado; 2003 etc. = servidor inacessível
+        codigo = getattr(erro.orig, "args", [None])[0]
+        if codigo in (1044, 1045, 1227):
+            raise SystemExit(
+                f"Acesso negado ou sem permissão para criar o banco '{nome}'. Confira usuário e senha "
+                f"da DATABASE_URL, ou crie o banco manualmente (CREATE DATABASE {nome};).\n{erro.orig}"
+            )
+        raise SystemExit(
+            "Não foi possível conectar ao MySQL. Confira se o servidor está ligado "
+            f"e se usuário, senha, host e porta da DATABASE_URL estão certos.\n{erro.orig}"
+        )
+    except ProgrammingError as erro:
+        raise SystemExit(
+            f"O usuário da DATABASE_URL não tem permissão para criar o banco '{nome}'. "
+            f"Crie-o manualmente (CREATE DATABASE {nome};) ou use um usuário com permissão.\n{erro.orig}"
+        )
+    finally:
+        admin.dispose()
+
+
+def ler(nome):
+    caminho = GOLD / f"{nome}.parquet"
+    if not caminho.exists():
+        raise SystemExit(f"Arquivo não encontrado: {caminho}. Rode transform/gold.py antes.")
+    return pd.read_parquet(caminho)
+
+
+def para_utc_ingenuo(df, colunas):
+    """DATETIME do MySQL não tem fuso: converte para UTC e remove o fuso."""
+    df = df.copy()
+    for c in colunas:
+        df[c] = pd.to_datetime(df[c], utc=True).dt.tz_localize(None)
+    return df
+
+
+def main():
+    dim_produto = para_utc_ingenuo(ler("dim_produto"), ["primeira_vez_visto"])
+    dim_data = ler("dim_data")
+    fato = para_utc_ingenuo(ler("fact_preco_produto"), ["atualizado_em"])
+
+    garantir_banco(DATABASE_URL)
+    engine = create_engine(DATABASE_URL)
+
+    with engine.begin() as conn:
+        for comando in DDL:
+            conn.execute(text(comando))
+
+    # Tabelas de passagem; o DDL acima já fez commit (limitação do MySQL),
+    # mas a carga abaixo roda numa única transação: se falhar, volta tudo.
+    with engine.begin() as conn:
+        dim_data.to_sql("stg_dim_data", conn, if_exists="replace", index=False)
+        dim_produto.to_sql("stg_dim_produto", conn, if_exists="replace", index=False)
+        fato.to_sql("stg_fato", conn, if_exists="replace", index=False)
+        for comando in UPSERT:
+            conn.execute(text(comando))
+
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE IF EXISTS stg_dim_data, stg_dim_produto, stg_fato"))
+
+    with engine.connect() as conn:
+        for tabela in ("dim_produto", "dim_data", "fact_preco_produto"):
+            n = conn.execute(text(f"SELECT COUNT(*) FROM {tabela}")).scalar()
+            print(f"{tabela}: {n} linhas")
+
+
+if __name__ == "__main__":
+    main()
