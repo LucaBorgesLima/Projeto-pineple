@@ -8,7 +8,7 @@ import requests
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from utils.log import configurar_log, falhar  # noqa: E402
+from utils.log import configurar_log, falhar  
 
 log = configurar_log("cambio")
 
